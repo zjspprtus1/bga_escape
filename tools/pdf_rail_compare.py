@@ -1,14 +1,12 @@
 #!/usr/bin/env python3
-"""두 입력(PDF 또는 캡처 이미지)의 전원 레일 / 디커플링 캡 구성이 같은지 비교.
+"""두 입력(PDF 또는 캡처 이미지)의 전원 레일 / 디커플링 캡 구성이 같은지 비교. 전부 로컬 실행.
 
 사용:
   python3 pdf_rail_compare.py 작업.pdf 원본_캡처.png --ignore 100nF
-  python3 pdf_rail_compare.py a.pdf b.pdf --vision        # PDF도 비전으로 읽기
 
-입력 종류별 추출 방식
-  .pdf            : 텍스트 레이어 직접 파싱 (API 불필요, 벡터 텍스트 PDF만)
-  .png/.jpg/...   : Claude 비전 API로 읽기 (ANTHROPIC_API_KEY 필요, pip install anthropic pillow)
-  --vision        : PDF도 페이지를 이미지로 렌더링해서 비전으로 읽기
+입력별 추출 방식 (외부 전송 없음)
+  .pdf          : 텍스트 레이어 직접 파싱           (pip install pdfplumber)
+  .png/.jpg ... : 로컬 OCR(rapidocr, 오프라인)       (pip install rapidocr-onnxruntime pillow)
 
 추출 항목
   - 레일 이름   : VDD 가 들어간 net 이름. ADC_/KDC_ 접두사, _CAP, _0 접미사는 정규화
@@ -18,7 +16,7 @@
   shared  : 레일 목록 박스 하나 + 캡 뱅크 하나(블록도). 모든 캡이 모든 레일에 공통
   auto    : 레일 이름이 2번 이상 등장하면 section, 아니면 shared
 """
-import argparse, base64, io, json, os, re, sys, math
+import argparse, os, re, sys, math
 from collections import Counter, defaultdict
 import pdfplumber
 
@@ -33,6 +31,15 @@ def norm_rail(tok):
     t = re.sub(r"_CAP(?=_|$)", "", t)
     t = re.sub(r"_\d+$", "", t)          # 끝의 _0 같은 인스턴스 접미사
     return t
+
+
+def rail_key(tok):
+    """매칭용 키: OCR이 _ 를 빠뜨리거나 0 을 O 로 읽어도 같은 키가 되게 한다."""
+    k = re.sub(r"[^A-Z0-9]", "", tok.upper())
+    k = re.sub(r"^(ADC|KDC)", "", k)
+    k = re.sub(r"[0O]$", "", k)
+    k = re.sub(r"CAP$", "", k)
+    return re.sub(r"[0O]$", "", k)
 
 
 def cap_pf(tok):
@@ -50,146 +57,109 @@ def fmt(pf):
     return f"{pf:g}pF"
 
 
-IMG_EXT = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
-           ".gif": "image/gif", ".webp": "image/webp"}
-DEFAULT_MODEL = "claude-opus-5-5"
-ASSUME_YES = False
-
-VISION_SCHEMA = {
-    "type": "object",
-    "properties": {
-        "rails": {
-            "type": "array",
-            "items": {
-                "type": "object",
-                "properties": {
-                    "name": {"type": "string"},
-                    "caps": {"type": "array", "items": {
-                        "type": "object",
-                        "properties": {"value": {"type": "string"}, "ref": {"type": "string"}},
-                        "required": ["value", "ref"], "additionalProperties": False}},
-                },
-                "required": ["name", "caps"], "additionalProperties": False,
-            },
-        },
-        "uncertain": {"type": "array", "items": {"type": "string"}},
-    },
-    "required": ["rails", "uncertain"], "additionalProperties": False,
-}
-
-VISION_PROMPT = """이미지는 전원 레일(power rail)과 디커플링 캐패시터를 보여주는 회로도 또는 블록 다이어그램이다.
-각 전원 레일마다 그 레일에 붙은 캐패시터를 모두 추출해서 JSON으로 답해라.
-
-규칙:
-- name: 레일 이름 (예: VDD_NPU_M, AVDD085_PCIE_4L). 큰 제목 글씨나 net 이름에서 읽어라.
-- caps[].value: 이미지에 적힌 값을 글자 그대로 (예: "4.7UF", "10uF", "100nF"). 소수점을 절대 빠뜨리거나 추가하지 마라 (4.7uF 와 47uF 는 다르다).
-- caps[].ref: 레퍼런스 번호 (C0117 등). 안 보이면 "".
-- 블록 다이어그램처럼 여러 레일이 캐패시터 뱅크 하나를 공유하면, 같은 캐패시터 목록을 각 레일에 똑같이 넣어라.
-- 캐패시터 수를 세어서 그림에 보이는 개수만큼 정확히 넣어라 (같은 값이 2개면 2번).
-- 확신이 없는 값은 가장 그럴듯한 값을 넣고, uncertain 배열에 "레일명: 이유" 로 적어라.
-- 게이트 RC 필터용 캡, 저항 등 전원 디커플링이 아닌 것도 보이면 일단 포함하되 ref 로 구분할 수 있게 해라."""
+IMG_EXT = {".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff", ".webp"}
+_OCR = None
+LOW_CONF = 0.85
+_DIGIT_FIX = str.maketrans({"O": "0", "o": "0", "l": "1", "I": "1", "i": "1", ",": ".", "S": "5"})
+_CAPFIX = re.compile(r"^([0-9OolIi.,S]+)([pnuµμPNU]F)$")
 
 
-def _png_bytes(img, min_edge=1600):
-    from PIL import Image
-    img = img.convert("RGB")
-    if max(img.size) < min_edge:                       # 작은 캡처는 확대해서 글자 인식률 향상
-        k = math.ceil(min_edge / max(img.size))
-        img = img.resize((img.width * k, img.height * k), Image.LANCZOS)
-    buf = io.BytesIO(); img.save(buf, "PNG")
-    return buf.getvalue()
+def fix_cap_token(t):
+    """OCR 오인식 보정: 1OUF -> 10UF, 4,7UF -> 4.7UF"""
+    m = _CAPFIX.match(t)
+    return m.group(1).translate(_DIGIT_FIX) + m.group(2) if m else t
 
 
-def load_images(path, force_vision):
-    """(png bytes) 리스트. 이미지 파일이면 1장, PDF 면 페이지별 렌더링."""
-    from PIL import Image
-    if os.path.splitext(path)[1].lower() in IMG_EXT:
-        return [_png_bytes(Image.open(path))]
+def words_from_pdf(path):
+    """[(text, x, y, conf)] - PDF 텍스트 레이어"""
+    out = []
     with pdfplumber.open(path) as pdf:
-        return [_png_bytes(pg.to_image(resolution=200).original) for pg in pdf.pages]
+        for pi, page in enumerate(pdf.pages):
+            for w in page.extract_words(keep_blank_chars=False):
+                out.append((w["text"], (w["x0"] + w["x1"]) / 2,
+                            (w["top"] + w["bottom"]) / 2 + pi * 10000, 1.0))
+    return out
 
 
-def vision_extract(path, model, dump=False):
+def words_from_image(path, rail_re, scale_to=2400):
+    """[(text, x, y, conf)] - 로컬 OCR (rapidocr-onnxruntime, 오프라인)"""
     try:
-        import anthropic
+        import numpy as np
+        from PIL import Image
+        from rapidocr_onnxruntime import RapidOCR
     except ImportError:
-        sys.exit("anthropic 패키지가 필요합니다: pip install anthropic pillow")
-    if not os.environ.get("ANTHROPIC_API_KEY"):
-        sys.exit("ANTHROPIC_API_KEY 환경변수를 설정하세요 (또는 `ant auth login`).")
-    print(f"[주의] '{path}' 이미지가 Anthropic API 서버로 전송됩니다. "
-          "사내 보안 규정을 확인하세요.", file=sys.stderr)
-    if not ASSUME_YES:
-        try:
-            ok = input("전송할까요? [y/N] ").strip().lower() == "y"
-        except EOFError:
-            ok = False
-        if not ok:
-            sys.exit("취소됨 (아무것도 전송하지 않았습니다). 비대화형이면 -y 를 쓰세요.")
-    client = anthropic.Anthropic()
-    content = []
-    for png in load_images(path, True):
-        content.append({"type": "image", "source": {
-            "type": "base64", "media_type": "image/png",
-            "data": base64.standard_b64encode(png).decode()}})
-    content.append({"type": "text", "text": VISION_PROMPT})
-    try:
-        resp = client.messages.create(
-            model=model, max_tokens=16000,
-            output_config={"effort": "high",
-                           "format": {"type": "json_schema", "schema": VISION_SCHEMA}},
-            messages=[{"role": "user", "content": content}],
-        )
-    except anthropic.APIStatusError as e:
-        sys.exit(f"API 오류 {e.status_code}: {e.message}")
-    except anthropic.APIConnectionError as e:
-        sys.exit(f"네트워크 오류: {e}")
-    if resp.stop_reason == "refusal":
-        sys.exit("모델이 응답을 거부했습니다: %s" % (resp.stop_details,))
-    if resp.stop_reason == "max_tokens":
-        sys.exit("응답이 잘렸습니다 (max_tokens)")
-    data = json.loads(next(b.text for b in resp.content if b.type == "text"))
-    if dump:
-        print(f"--- vision 추출 결과: {path}\n{json.dumps(data, ensure_ascii=False, indent=1)}\n", file=sys.stderr)
-    return data
-
-
-def from_vision(data, ignore):
-    result = {}
-    for r in data["rails"]:
-        n = norm_rail(r["name"])
-        c = result.setdefault(n, Counter())
-        for cap in r["caps"]:
-            v = cap_pf(cap["value"].replace(" ", ""))
-            if v is None:
-                print(f"[warn] {n}: 캡 값을 해석 못 함: {cap['value']!r}", file=sys.stderr)
-            elif v not in ignore:
-                c[v] += 1
-    for u in data["uncertain"]:
-        print(f"[확인 필요] {u}", file=sys.stderr)
-    return result
-
-
-def load(path, rail_re, mode, ignore, vision, model, dump):
-    is_img = os.path.splitext(path)[1].lower() in IMG_EXT
-    if is_img or vision:
-        return "vision", from_vision(vision_extract(path, model, dump), ignore)
-    return extract(path, rail_re, mode, ignore)
+        sys.exit("pip install rapidocr-onnxruntime pillow numpy")
+    global _OCR
+    _OCR = _OCR or RapidOCR()
+    img = Image.open(path).convert("RGB")
+    k = max(1.0, scale_to / max(img.size))          # 작은 캡처는 확대
+    if k > 1:
+        img = img.resize((round(img.width * k), round(img.height * k)), Image.LANCZOS)
+    res, _ = _OCR(np.array(img))
+    lines = []   # [text, x0, x1, y, h, score]
+    for box, text, score in res or []:
+        xs = [p[0] for p in box]; ys = [p[1] for p in box]
+        lines.append([text, min(xs) / k, max(xs) / k, sum(ys) / len(ys) / k,
+                      (max(ys) - min(ys)) / k, float(score)])
+    # 큰 제목 글씨의 _ 때문에 OCR이 "VDD" "NPU" "M" 으로 쪼갠 레일 이름을 다시 이어붙임
+    lines.sort(key=lambda l: (round(l[3] / max(l[4], 1)), l[1]))
+    merged_lines = []
+    for l in lines:
+        pv = merged_lines[-1] if merged_lines else None
+        if (pv and abs(l[3] - pv[3]) < 0.5 * pv[4] and 0 <= l[1] - pv[2] <= 2.5 * pv[4]
+                and rail_re.fullmatch((pv[0] + "_" + l[0]).replace(" ", "_").upper())):
+            pv[0] += "_" + l[0]; pv[2] = l[2]; pv[5] = min(pv[5], l[5])
+        else:
+            merged_lines.append(l)
+    out = []
+    for text, x0, x1, y, h, score in merged_lines:
+        toks = [text.replace(" ", "_")] if rail_re.fullmatch(text.replace(" ", "_").upper()) else text.split()
+        # "4.7 UF" 처럼 쪼개진 값 합치기
+        merged = []
+        for t in toks:
+            if merged and re.fullmatch(r"[pnuµμPNU]F", t, re.I) and re.fullmatch(r"[0-9OolIi.,S]+", merged[-1]):
+                merged[-1] += t
+            else:
+                merged.append(t)
+        n = max(sum(len(t) for t in merged), 1); pos = 0
+        for t in merged:                              # 줄 안에서 단어 x 위치 추정
+            out.append((t, x0 + (x1 - x0) * (pos + len(t) / 2) / n, y, float(score)))
+            pos += len(t)
+    return out
 
 
 def extract(path, rail_re, mode, ignore):
-    rails, caps = [], []   # (name, x, y) / (pf, x, y)
-    with pdfplumber.open(path) as pdf:
-        for pi, page in enumerate(pdf.pages):
-            yoff = pi * 10000
-            for w in page.extract_words(keep_blank_chars=False):
-                t = w["text"].strip("(),;:")
-                x, y = (w["x0"] + w["x1"]) / 2, (w["top"] + w["bottom"]) / 2 + yoff
-                if rail_re.fullmatch(t.upper()):
-                    rails.append((norm_rail(t), x, y))
-                else:
-                    v = cap_pf(t)
+    is_img = os.path.splitext(path)[1].lower() in IMG_EXT
+    words = words_from_image(path, rail_re) if is_img else words_from_pdf(path)
+    rails, caps, disp = [], [], {}   # (key, x, y) / (pf, x, y) / key->표시 이름
+    for text, x, y, conf in words:
+        t = text.strip("(),;:")
+        if is_img:
+            t = fix_cap_token(t)
+            t = re.sub(r"_O$", "_0", t)
+        if rail_re.fullmatch(t.upper()):
+            rails.append((rail_key(t), x, y))
+            nm = norm_rail(t)
+            if nm.count("_") > disp.get(rail_key(t), "").count("_") or rail_key(t) not in disp:
+                disp[rail_key(t)] = nm
+        else:
+            parts = re.findall(r"\d+(?:\.\d+)?[pnuµμ]F", t, re.I) if is_img and len(t) > 6 else [t]
+            if len(parts) > 1:                       # "47UF47UF" 처럼 붙은 경우
+                for q in parts:
+                    v = cap_pf(q)
                     if v is not None and v not in ignore:
                         caps.append((v, x, y))
+                print(f"[확인 필요] {os.path.basename(path)}: '{text}' 붙어서 읽힘 -> {parts}", file=sys.stderr)
+                continue
+            v = cap_pf(t)
+            if v is None and is_img and re.search(r"\d.*[0-9OUuNnPp]F?$", t) and re.search(r"F$|0F$", t, re.I):
+                print(f"[확인 필요] {os.path.basename(path)}: '{text}' 캡 값으로 해석 못 함 "
+                      f"(x={x:.0f}, y={y:.0f})", file=sys.stderr)
+            if v is not None and v not in ignore:
+                caps.append((v, x, y))
+                if conf < LOW_CONF:
+                    print(f"[확인 필요] {os.path.basename(path)}: '{text}' OCR 신뢰도 {conf:.2f} "
+                          f"(x={x:.0f}, y={y:.0f})", file=sys.stderr)
     names = Counter(n for n, _, _ in rails)
     if mode == "auto":
         mode = "section" if names and min(names.values()) >= 2 else "shared"
@@ -202,7 +172,7 @@ def extract(path, rail_re, mode, ignore):
         for v, x, y in caps:
             n = min(rails, key=lambda r: math.hypot((r[1] - x) * 0.3, r[2] - y))[0]
             result[n][v] += 1
-    return mode, result
+    return ("ocr+" if is_img else "") + mode, result, disp
 
 
 def main():
@@ -212,31 +182,27 @@ def main():
     ap.add_argument("--ignore", nargs="*", default=[], help="비교에서 뺄 캡 값 (예: 100nF)")
     ap.add_argument("--mode-a", default="auto", choices=["auto", "section", "shared"])
     ap.add_argument("--mode-b", default="auto", choices=["auto", "section", "shared"])
-    ap.add_argument("--vision", action="store_true", help="PDF도 Claude 비전으로 읽기")
-    ap.add_argument("--model", default=DEFAULT_MODEL)
-    ap.add_argument("--dump", action="store_true", help="비전이 읽은 원본 JSON을 stderr에 출력 (검증용)")
-    ap.add_argument("-y", "--yes", action="store_true", help="외부 전송 확인 질문 생략")
     a = ap.parse_args()
-    global ASSUME_YES
-    ASSUME_YES = a.yes
     rail_re = re.compile(a.rail_regex)
     ign = set()
     for s in a.ignore:
         m = CAP_RE.match(s)
         ign.add(round(float(m.group(1)) * UNIT[m.group(2).lower()]))
-    ma, ra = load(a.a, rail_re, a.mode_a, ign, a.vision, a.model, a.dump)
-    mb, rb = load(a.b, rail_re, a.mode_b, ign, a.vision, a.model, a.dump)
+    ma, ra, da = extract(a.a, rail_re, a.mode_a, ign)
+    mb, rb, db = extract(a.b, rail_re, a.mode_b, ign)
     print(f"A: {a.a} [{ma}]  rails={len(ra)}\nB: {a.b} [{mb}]  rails={len(rb)}\n")
     ok = True
-    for n in sorted(set(ra) | set(rb)):
+    disp = {**db, **da}
+    for n in sorted(set(ra) | set(rb), key=lambda k: disp[k]):
+        name = disp[n]
         if n not in ra or n not in rb:
-            print(f"[FAIL] {n}: {'A' if n not in ra else 'B'} 에 없음"); ok = False; continue
+            print(f"[FAIL] {name}: {'A' if n not in ra else 'B'} 에 없음"); ok = False; continue
         ca, cb = ra[n], rb[n]
         if ca == cb:
-            print(f"[ OK ] {n}: {', '.join(fmt(v)+('x%d'%c if c>1 else '') for v,c in sorted(ca.items()))}")
+            print(f"[ OK ] {name}: {', '.join(fmt(v)+('x%d'%c if c>1 else '') for v,c in sorted(ca.items()))}")
         else:
             ok = False
-            print(f"[FAIL] {n}")
+            print(f"[FAIL] {name}")
             for v in sorted(set(ca) | set(cb)):
                 if ca[v] != cb[v]:
                     print(f"         {fmt(v)}: A={ca[v]}  B={cb[v]}")

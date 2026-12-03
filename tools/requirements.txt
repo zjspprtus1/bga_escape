@@ -1,0 +1,4 @@
+pdfplumber
+rapidocr-onnxruntime
+pillow
+numpy
